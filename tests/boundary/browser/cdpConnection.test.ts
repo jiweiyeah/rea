@@ -22,6 +22,7 @@ import {
   startFakeCdpBrowser,
   type FakeCdpBrowser,
 } from "../../fixtures/fakeCdpBrowser.js";
+import { settledCause } from "../../support/lifecycleHarness.js";
 import { waitFor } from "../../support/testWait.js";
 
 expectTypeOf<"Accessibility.getPartialAXTree">().not.toExtend<
@@ -109,6 +110,26 @@ describe("CDP connection admission cancellation", () => {
       throw new Error("Expected admission cancellation");
     expect(failure.cause).toBe(reason);
   });
+});
+
+it("shares the transport close with callers reentering from disconnect listeners", async () => {
+  const browser = await startFakeCdpBrowser();
+  browsers.push(browser);
+  const root = await CdpConnection.connect(
+    browser.browserWebSocketUrl,
+    "inspect_web_page",
+  );
+  const peer = root.withOperation("list_browser_targets", 5_000);
+  const joined: Promise<void>[] = [];
+  for (const connection of [peer, root])
+    connection.onDisconnect(() => joined.push(connection.close()));
+
+  const closing = root.close();
+  await Promise.all([closing, ...joined]);
+  expect(joined).toHaveLength(2);
+  for (const attempt of joined) expect(attempt).toBe(closing);
+  expect(peer.isReusable()).toBe(false);
+  await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
 });
 
 describe("CDP connection response correlation", () => {
@@ -323,6 +344,22 @@ describe("CDP handshake cancellation", () => {
   });
 });
 
+const replyToPageEnable = async (
+  browser: FakeCdpBrowser,
+  connection: CdpConnection,
+  sessionId: string,
+  reply: Readonly<Record<string, unknown>>,
+) => {
+  const rejection = settledCause(connection.send("Page.enable", {}, sessionId));
+  await waitFor(() => expect(browser.commands).toHaveLength(1));
+  const [command] = browser.commands;
+  if (command === undefined)
+    throw new Error("Fake browser received no command");
+  expect(command).toMatchObject({ method: "Page.enable", sessionId });
+  browser.emitRawMessage(JSON.stringify({ ...reply, id: command.id }));
+  return rejection;
+};
+
 describe("CDP connection command responses", () => {
   it("rejects invalid UTF-8 replies without aliasing a literal replacement character", async () => {
     const browser = await startFakeCdpBrowser({
@@ -345,10 +382,7 @@ describe("CDP connection command responses", () => {
         ),
       );
       await expect(control).resolves.toEqual({ storageKey: "�" });
-      const pending = connection.send("Storage.getStorageKey");
-      const rejected = expect(pending).rejects.toMatchObject({
-        reason: "protocol_error",
-      });
+      const rejected = settledCause(connection.send("Storage.getStorageKey"));
       await waitFor(() => expect(browser.commands).toHaveLength(2));
       browser.emitRawMessage(
         Buffer.concat([
@@ -359,7 +393,7 @@ describe("CDP connection command responses", () => {
           Buffer.from('"}}'),
         ]),
       );
-      await rejected;
+      expect(await rejected).toMatchObject({ reason: "protocol_error" });
       expect(connection.isReusable()).toBe(false);
     } finally {
       await connection.close();
@@ -378,17 +412,16 @@ describe("CDP connection command responses", () => {
         "observe_web_session",
       );
       try {
-        const pending = connection.send("Page.enable", {}, selectedSession);
-        const rejection = expect(pending).rejects.toMatchObject({
+        const failure = await replyToPageEnable(
+          browser,
+          connection,
+          selectedSession,
+          reply,
+        );
+        expect(failure).toMatchObject({
           _tag: "BrowserObservationError",
           reason: "protocol_error",
         });
-        await waitFor(() => expect(browser.commands).toHaveLength(1));
-        const command = browser.commands[0];
-        if (command === undefined)
-          throw new Error("Fake browser received no command");
-        browser.emitRawMessage(JSON.stringify({ id: command.id, ...reply }));
-        await rejection;
         await expect(connection.send("Runtime.enable")).rejects.toMatchObject({
           reason: "protocol_error",
         });
@@ -406,26 +439,17 @@ describe("CDP connection command responses", () => {
       "capture_browser_scenario",
     );
     try {
-      const pending = connection.send("Page.enable", {}, "detached-session");
-      const rejection = expect(pending).rejects.toMatchObject({
+      const failure = await replyToPageEnable(
+        browser,
+        connection,
+        "detached-session",
+        { error: detachedError },
+      );
+      expect(failure).toMatchObject({
         command: "Page.enable",
         code: -32_001,
         reportedMessage: "Session with given id not found.",
       });
-      await waitFor(() => expect(browser.commands).toHaveLength(1));
-      const command = browser.commands[0];
-      if (command === undefined)
-        throw new Error("Fake browser received no command");
-      browser.emitRawMessage(
-        JSON.stringify({
-          id: command.id,
-          error: {
-            code: -32_001,
-            message: "Session with given id not found.",
-          },
-        }),
-      );
-      await rejection;
       await expect(connection.send("Runtime.enable")).resolves.toEqual({});
     } finally {
       await connection.close();
@@ -485,6 +509,13 @@ describe("CDP connection payload budgets", () => {
       await expect(connection.send("Debugger.enable")).rejects.toMatchObject({
         reason: "payload_limit",
       });
+      await connection.close();
+      const afterClose = vi.fn();
+      connection.onDisconnect(afterClose);
+      expect(afterClose).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: "payload_limit" }),
+      );
+      expect(disconnected).toHaveBeenCalledTimes(1);
       expect(browser.commands).toHaveLength(2);
     } finally {
       await connection?.close();
@@ -619,10 +650,7 @@ describe("CDP event subscriber failures", () => {
       connection.onEvent(later);
       const protocolFailures: unknown[] = [];
       connection.onProtocolFailure((error) => protocolFailures.push(error));
-      const pending = connection.send("Storage.getStorageKey", {}).then(
-        () => undefined,
-        (cause: unknown) => cause,
-      );
+      const pending = settledCause(connection.send("Storage.getStorageKey"));
       await waitFor(() => expect(browser.commands).toHaveLength(1));
       browser.emitEvent({ method: "Target.targetCreated", params: {} });
 
@@ -646,6 +674,20 @@ describe("CDP event subscriber failures", () => {
       expect(connection.isReusable()).toBe(false);
       connection.beginCleanupGrace(1_000);
       await expect(connection.send("Page.enable")).resolves.toEqual({});
+
+      const cleanup = settledCause(connection.send("Storage.getStorageKey"));
+      await waitFor(() => expect(browser.commands).toHaveLength(3));
+      browser.emitRawMessage('{"id":0}');
+      expect(await cleanup).toMatchObject({
+        reason: "protocol_error",
+        cause: listenerFailure,
+      });
+      await expect(connection.send("Page.disable")).rejects.toMatchObject({
+        reason: "protocol_error",
+        cause: listenerFailure,
+      });
+      expect(protocolFailures).toHaveLength(1);
+      expect(browser.commands).toHaveLength(3);
     } finally {
       await connection.close();
     }
